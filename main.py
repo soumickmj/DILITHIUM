@@ -23,7 +23,8 @@ __maintainer__ = "Chethan Radhakrishna"
 __email__ = "chethan.radhakrishna@st.ovgu.de"
 __status__ = "Development"
 
-torch.autograd.set_detect_anomaly(True)
+import os
+# Anomaly detection is a debugging aid: it turns AMP overflows into crashes and slows training. Enable with -detect_anomaly True.
 torch.backends.cudnn.deterministic = True
 torch.backends.cudnn.benchmark = False
 torch.manual_seed(2022)
@@ -104,6 +105,9 @@ if __name__ == '__main__':
                         help="HuggingFace Hub repo ID to load pretrained weights from, "
                              "e.g. soumickmj/DILITHIUM_UnSup_AttWNet3D. "
                              "When set, -pre_train and -load_path are ignored.")
+    parser.add_argument('-hf_subfolder',
+                        default="fold0",
+                        help="Fold of the released HuggingFace model to load (fold0 ... fold4)")
     parser.add_argument('-checkpoint_filename',
                         default="",
                         help="Provide filename of the checkpoint if different from 'checkpoint'")
@@ -255,11 +259,31 @@ if __name__ == '__main__':
     parser.add_argument("-use_FTL",
                         default=False,
                         help="Set this to true to use FocalTverskyLoss")
+    parser.add_argument("-recon_plain_l1",
+                        default=False,
+                        help="Ablation: plain voxel-wise L1 reconstruction loss instead of the perceptual loss")
+    parser.add_argument("-vol_norm",
+                        default=False,
+                        help="Training normalisation: True = divide by the volume maximum; False (default, used in the paper) = divide each patch by its maximum")
+    parser.add_argument("-resume",
+                        default=False,
+                        help="Resume training from checkpointlast.pth in the output folder (for wall-time-limited clusters)")
+    parser.add_argument("-postprocessing_json",
+                        default="",
+                        help="Binarisation rule (postprocessing.json of a released fold, or the output of tools/calibrate.py); "
+                             "without it, test/predict only save the soft outputs")
+    parser.add_argument("-postprocessing_variant",
+                        default="3d",
+                        help="'3d' = rule calibrated on 3D annotations; '2d' = channel from MIP annotations + vessel-volume prior")
+    parser.add_argument("-detect_anomaly",
+                        default=False,
+                        help="Enable torch.autograd anomaly detection (debugging only)")
     parser.add_argument("-use_mtadam",
                         default=False,
                         help="Set this to true to use mTadam optimizer")
 
     args = parser.parse_args()
+    torch.autograd.set_detect_anomaly(str(args.detect_anomaly).lower() == "true")
 
     MODEL_NAME = args.model_name
     DATASET_FOLDER = args.dataset_path
@@ -314,7 +338,7 @@ if __name__ == '__main__':
     # models
     if args.hf_model:
         from utils.model_manager import load_model_from_hf
-        model = torch.nn.DataParallel(load_model_from_hf(args.hf_model))
+        model = torch.nn.DataParallel(load_model_from_hf(args.hf_model, args.hf_subfolder))
     else:
         model = torch.nn.DataParallel(get_model(model_no=args.model, output_ch=args.num_classes))
     model.cuda()

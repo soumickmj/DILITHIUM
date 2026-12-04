@@ -18,6 +18,9 @@ from skimage.morphology import area_opening, ball, dilation
 from torch.amp import GradScaler, autocast
 from tqdm import tqdm
 import sys
+import os
+import json
+import nibabel as nib
 
 from evaluation.metrics import (SoftNCutsLoss, ReconstructionLoss, l2_regularisation_loss, FocalTverskyLoss)
 from utils.datasets import SRDataset
@@ -112,6 +115,8 @@ class Pipeline:
         # self.reconstruction_loss.cuda()
         self.reconstruction_loss = ReconstructionLoss(recr_loss_model_path=cmd_args.recr_loss_model_path,
                                                       loss_type="L1")
+        if str(getattr(cmd_args, "recon_plain_l1", False)).lower() == "true":
+            self.reconstruction_loss = torch.nn.L1Loss()  # ablation (-recon_plain_l1 True)
         self.mip_loss = FocalTverskyLoss()
         self.mip_axis = cmd_args.mip_axis
         # self.dice = Dice()
@@ -125,6 +130,10 @@ class Pipeline:
         self.footprint_radius = cmd_args.footprint_radius
 
         self.save_img = str(cmd_args).lower() == "true"
+        self.vol_norm = str(cmd_args.vol_norm).lower() == "true"
+        self.resume = str(getattr(cmd_args, "resume", False)).lower() == "true"
+        self.postprocessing_json = getattr(cmd_args, "postprocessing_json", "") or ""
+        self.postprocessing_variant = getattr(cmd_args, "postprocessing_variant", "3d")
 
         self.LOWEST_LOSS = float('inf')
 
@@ -148,7 +157,7 @@ class Pipeline:
                                      model_name=self.model_name,
                                      stride_depth=self.stride_depth, stride_length=self.stride_length,
                                      stride_width=self.stride_width, fly_under_percent=None,
-                                     patch_size_us=self.patch_size, pre_interpolate=None, norm_data=False,
+                                     patch_size_us=self.patch_size, pre_interpolate=None, norm_data=self.vol_norm,
                                      pre_load=True,
                                      return_coords=True,
                                      threshold=self.init_threshold)
@@ -156,7 +165,7 @@ class Pipeline:
                                                      num_samples=self.samples_per_epoch)
             self.train_loader = torch.utils.data.DataLoader(training_set, batch_size=self.batch_size,
                                                             num_workers=self.num_worker,
-                                                            sampler=sampler, pin_memory=True)
+                                                            sampler=sampler, pin_memory=False)
             validation_set = Pipeline.create_tio_sub_ds(dir_path=self.DATASET_PATH + '/validate/',
                                                         label_dir_path=self.label_dir_path_val,
                                                         output_path=self.OUTPUT_PATH,
@@ -166,17 +175,18 @@ class Pipeline:
                                                         stride_width=self.stride_width,
                                                         stride_depth=self.stride_depth,
                                                         logger=self.logger, is_validate=True,
-                                                        init_threshold=self.init_threshold)
+                                                        init_threshold=self.init_threshold,
+                                                        norm_data=self.vol_norm)
             sampler = torch.utils.data.RandomSampler(data_source=validation_set, replacement=True,
                                                      num_samples=self.samples_per_epoch)
             self.validate_loader = torch.utils.data.DataLoader(validation_set, batch_size=self.batch_size,
                                                                shuffle=False, num_workers=self.num_worker,
-                                                               pin_memory=True, sampler=sampler)
+                                                               pin_memory=False, sampler=sampler)
 
     @staticmethod
     def create_tio_sub_ds(patch_size, dir_path, stride_length, stride_width, stride_depth,
                           logger, output_path, model_name, is_validate=False,
-                          get_subjects_only=False, label_dir_path=None, init_threshold=3):
+                          get_subjects_only=False, label_dir_path=None, init_threshold=3, norm_data=False):
         """
         Purpose: Creates 3D patches from 3D volumes using torchio and SRDataset
         :param dir_path: Path to 3D MRA volumes
@@ -201,7 +211,7 @@ class Pipeline:
                                       model_name=model_name,
                                       stride_depth=stride_depth, stride_length=stride_length,
                                       stride_width=stride_width, fly_under_percent=None,
-                                      patch_size_us=patch_size, pre_interpolate=None, norm_data=False,
+                                      patch_size_us=patch_size, pre_interpolate=None, norm_data=norm_data,
                                       pre_load=True,
                                       return_coords=True, threshold=init_threshold)
             overlap = np.subtract(patch_size, (stride_length, stride_width, stride_depth))
@@ -289,7 +299,19 @@ class Pipeline:
         self.logger.debug("Training...")
 
         training_batch_index = 0
-        for epoch in range(self.num_epochs):
+        start_epoch = 0
+        # Resume support for wall-time-limited clusters (-resume True); does not change the optimisation
+        last_ck = os.path.join(self.CHECKPOINT_PATH, "checkpointlast.pth")
+        if self.resume and os.path.exists(last_ck):
+            ck = torch.load(last_ck, map_location="cuda", weights_only=False)
+            self.model.load_state_dict(ck['state_dict'])
+            self.optimizer.load_state_dict(ck['optimizer'])
+            self.scaler.load_state_dict(ck['amp'])
+            start_epoch = ck['epoch'] + 1
+            self.LOWEST_LOSS = ck['lowest_loss']
+            training_batch_index = ck['training_batch_index']
+            self.logger.info("Resumed after epoch %d, lowest loss %s" % (ck['epoch'], str(self.LOWEST_LOSS)))
+        for epoch in range(start_epoch, self.num_epochs):
             print("Train Epoch: " + str(epoch) + " of " + str(self.num_epochs))
             self.model.train()  # make sure to assign mode:train, because in validation, mode is assigned as eval
             total_soft_ncut_loss = 0
@@ -298,10 +320,21 @@ class Pipeline:
             total_reg_loss = 0
             total_loss = 0
             num_batches = 0
+            skipped_steps, n_steps = 0, 0
+            if epoch == start_epoch:  # counter restarts on resume; run_fold.sh gate counts the full log
+                nan_batches = 0
+                nan_limit = int(self.num_epochs * len(self.train_loader) / 100)  # Amendment 4 gate (1% of batches)
 
             for batch_index, patches_batch in enumerate(tqdm(self.train_loader)):
+                if batch_index == 0:
+                    _x = patches_batch['img'][tio.DATA]
+                    self.logger.info("Input range epoch %d: min %.4f max %.4f" % (epoch, float(_x.min()), float(_x.max())))
 
-                local_batch = Pipeline.normaliser(patches_batch['img'][tio.DATA].float().cuda())
+                local_batch = patches_batch['img'][tio.DATA].float().cuda()
+                if not self.vol_norm:
+                    local_batch = Pipeline.normaliser(local_batch)
+                elif float(local_batch.max()) > 1.0001:  # volume normalisation must already have scaled the batch to [0,1]
+                    raise RuntimeError("vol_norm active but batch max = %f" % float(local_batch.max()))
                 # Transfer to GPU
                 self.logger.debug('Epoch: {} Batch Index: {}'.format(epoch, batch_index))
                 # Clear gradients
@@ -372,8 +405,19 @@ class Pipeline:
                         if self.clip_grads:
                             self.scaler.unscale_(self.optimizer)
                             torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1)
+                        _s0 = self.scaler.get_scale(); n_steps += 1
                         self.scaler.step(self.optimizer)
                         self.scaler.update()
+                        if self.scaler.get_scale() < _s0:  # step skipped by GradScaler (non-finite gradients)
+                            skipped_steps += 1
+                        # mixed-precision safeguards: keep the loss scale >= 1 (repeated overflow could otherwise drive it
+                        # to zero and corrupt the weights) and stop if NaN losses exceed 1 % of the training batches
+                        if self.scaler.get_scale() < 1.0:
+                            self.scaler.update(new_scale=1.0)
+                        if not torch.isfinite(loss).all():
+                            nan_batches += 1
+                            if nan_batches > nan_limit:
+                                raise RuntimeError("NaN training loss in %d batches (> %d): training diverged" % (nan_batches, nan_limit))
                 torch.cuda.empty_cache()
 
                 training_batch_index += 1
@@ -415,6 +459,7 @@ class Pipeline:
             total_loss /= (num_batches + 1.0)
 
             # Print every epoch
+            self.logger.info("Skipped (non-finite) optimizer steps in epoch %d: %d of %d" % (epoch, skipped_steps, n_steps))
             self.logger.info("Epoch:" + str(epoch) + " Average Training..." +
                              "\n SoftNcutLoss: " + str(total_soft_ncut_loss) +
                              " ReconstructionLoss: " + str(total_reconstr_loss) +
@@ -436,6 +481,15 @@ class Pipeline:
             torch.cuda.empty_cache()  # to avoid memory errors
             self.validate(training_batch_index, epoch)
             torch.cuda.empty_cache()  # to avoid memory errors
+            os.makedirs(self.CHECKPOINT_PATH, exist_ok=True)
+            # never overwrite the last good checkpoint with non-finite weights
+            bad = [k for k, v in self.model.state_dict().items() if v.is_floating_point() and not torch.isfinite(v).all()]
+            if bad:
+                raise RuntimeError("Non-finite weights after epoch %d (%d tensors, e.g. %s); checkpointlast kept" % (epoch, len(bad), bad[0]))
+            torch.save({'epoch_type': 'last', 'epoch': epoch, 'state_dict': self.model.state_dict(),
+                        'optimizer': self.optimizer.state_dict(), 'amp': self.scaler.state_dict(),
+                        'lowest_loss': self.LOWEST_LOSS, 'training_batch_index': training_batch_index}, last_ck + ".tmp")
+            os.replace(last_ck + ".tmp", last_ck)
 
         return self.model
 
@@ -468,13 +522,17 @@ class Pipeline:
                                                      num_samples=self.samples_per_epoch)
             data_loader = torch.utils.data.DataLoader(validation_set, batch_size=self.batch_size,
                                                       shuffle=False, num_workers=self.num_worker,
-                                                      pin_memory=True, sampler=sampler)
+                                                      pin_memory=False, sampler=sampler)
         writer = self.writer_validating
         with torch.no_grad():
             for index, patches_batch in enumerate(tqdm(data_loader)):
                 self.logger.info("loading" + str(index))
 
-                local_batch = Pipeline.normaliser(patches_batch['img'][tio.DATA].float().cuda())
+                local_batch = patches_batch['img'][tio.DATA].float().cuda()
+                if not self.vol_norm:
+                    local_batch = Pipeline.normaliser(local_batch)
+                elif float(local_batch.max()) > 1.0001:  # volume normalisation must already have scaled the batch to [0,1]
+                    raise RuntimeError("vol_norm active but batch max = %f" % float(local_batch.max()))
                 try:
                     mip_loss = torch.tensor(0.001).float().cuda()
                     with autocast(device_type="cuda", enabled=self.with_apex):
@@ -619,66 +677,40 @@ class Pipeline:
             test_subjects = subjects
 
         for test_subject in test_subjects:
-            # test_subject = test_subjects[0]
             subjectname = test_subject['subjectname']
+            # Inference normalisation (paper): every patch is divided by the maximum of the whole (pre-thresholded) volume.
+            # Per-patch normalisation at inference stretches background-only patches to the full intensity range.
+            vmax = max(float(test_subject['img'].data.max()), 1e-8)
             overlap = np.subtract(self.patch_size, (self.stride_length, self.stride_width, self.stride_depth))
-            grid_sampler = tio.inference.GridSampler(
-                test_subject,
-                self.patch_size,
-                overlap,
-            )
-
-            aggregator1 = tio.inference.GridAggregator(grid_sampler, overlap_mode="average")
-            aggregator2 = tio.inference.GridAggregator(grid_sampler, overlap_mode="average")
+            grid_sampler = tio.inference.GridSampler(test_subject, self.patch_size, overlap)
+            agg_feat = tio.inference.GridAggregator(grid_sampler, overlap_mode="average")
+            agg_soft = tio.inference.GridAggregator(grid_sampler, overlap_mode="average")
             patch_loader = torch.utils.data.DataLoader(grid_sampler, batch_size=self.batch_size, shuffle=False,
                                                        num_workers=self.num_worker)
-            # Extract volumetric segmentation prediction by combining overlapping 3D patch inferences
-            for index, patches_batch in enumerate(tqdm(patch_loader)):
-                local_batch = Pipeline.normaliser(patches_batch['img'][tio.DATA].float().cuda())
-                locations = patches_batch[tio.LOCATION]
-
-                with autocast(device_type="cuda", enabled=self.with_apex):
-                    class_preds, feature_rep = self.model(local_batch, ops="enc")
-                    feature_rep = torch.sigmoid(feature_rep)
-                    # reconstructed_patch = torch.sigmoid(reconstructed_patch)
-                    ignore, class_assignments = torch.max(class_preds, 1, keepdim=True)
-                    class_preds = class_preds.detach().type(local_batch.type())
-                    # reconstructed_patch = reconstructed_patch.detach().type(local_batch.type())
-                    ignore = ignore.detach()
-                    class_assignments = class_assignments.detach().type(local_batch.type())
-                    feature_rep = feature_rep.detach().type(local_batch.type())
-                # aggregator1.add_batch(class_preds, locations)
-                aggregator1.add_batch(feature_rep, locations)
-                aggregator2.add_batch(class_assignments, locations)
-
-            class_probs = aggregator1.get_output_tensor()
-            class_assignments = aggregator2.get_output_tensor()
-            # torch.save(class_probs, os.path.join(result_root, subjectname + "_class_probs.pth"))
-            # torch.save(class_assignments, os.path.join(result_root, subjectname + "_class_assignments.pth"))
-
-            # to avoid memory errors
+            with torch.no_grad():
+                for patches_batch in tqdm(patch_loader):
+                    local_batch = patches_batch['img'][tio.DATA].float().cuda() / vmax
+                    locations = patches_batch[tio.LOCATION]
+                    with autocast(device_type="cuda", enabled=self.with_apex):
+                        class_preds, feature_rep = self.model(local_batch, ops="enc")
+                        feature_rep = torch.sigmoid(feature_rep)
+                    agg_feat.add_batch(feature_rep.float(), locations)
+                    agg_soft.add_batch(class_preds.float(), locations)
+            feat = agg_feat.get_output_tensor().squeeze().numpy()
+            soft = agg_soft.get_output_tensor().numpy()
             torch.cuda.empty_cache()
-
-            # Segmentation post-processing
-            # 1. Apply otsu-threshold
-            thresh = threshold_otsu(class_probs.squeeze().numpy())
-            class_probs = class_probs < (thresh * self.otsu_thresh_param)
-
-            # 2. Apply morphological area-opening
-            opened = area_opening(class_probs.squeeze().numpy().astype(np.uint16),
-                                  area_threshold=self.area_opening_threshold)
-
-            # 3. Apply morphological dilation
-            footprint = ball(self.footprint_radius)
-            dilated = dilation(opened, footprint)
-
-            save_nifti(dilated, os.path.join(result_root, subjectname + ".nii.gz"))
-
-
-            # save_nifti(class_probs.squeeze().numpy().astype(np.float32),
-            #            os.path.join(result_root, subjectname + "_seg_vol.nii.gz"))
-            # save_nifti(reconstructed_image.squeeze().numpy().astype(np.float32),
-            #            os.path.join(result_root, subjectname + "_recr.nii.gz"))
+            if save_results:
+                # soft outputs: single-channel sigmoid map and the K softmax channels
+                np.save(os.path.join(result_root, subjectname + "_feat.npy"), feat.astype(np.float16))
+                np.save(os.path.join(result_root, subjectname + "_softmax.npy"), soft.astype(np.float16))
+                if self.postprocessing_json:
+                    # binarisation with a calibrated rule (postprocessing.json of the released models, or tools/calibrate.py)
+                    from tools.postprocess import binarise
+                    with open(self.postprocessing_json) as f:
+                        rule = json.load(f)
+                    mask = binarise(feat, soft, rule, variant=self.postprocessing_variant)
+                    nib.save(nib.Nifti1Image(mask.astype(np.uint8), test_subject['img'].affine),
+                             os.path.join(result_root, subjectname + ".nii.gz"))
 
     def predict(self, image_path, label_path, predict_logger, fold_index=""):
         """
