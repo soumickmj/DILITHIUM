@@ -1,110 +1,20 @@
 #!/usr/bin/env bash
-# run_inference.sh
-# Run inference on the test set for all 6 pretrained DILITHIUM models stored on HuggingFace Hub.
+# run_inference.sh — segment volumes with the released DILITHIUM models, as in the paper.
 #
-# Usage:
-#   1. Set DATASET_PATH to the folder containing your test data (must have a "test/" sub-folder).
-#   2. Set OUTPUT_PATH to the folder where results should be written.
-#   3. Run:  bash run_inference.sh
-#      or:   uv run bash run_inference.sh
-#
-# Dataset structure required:
-#   $DATASET_PATH/
-#     test/          ← 3D MRA volumes in .nii / .nii.gz format
-#     test_label/    ← corresponding GT labels (required for weakly-supervised runs)
-
+# For each model and fold: 3 % histogram pre-threshold, volume-maximum normalisation, 32^3 patches with stride 16,
+# averaged soft outputs, then binarisation with the fold's calibrated rule (postprocessing.json in the HF folder):
+#   VARIANT=3d : rule chosen on 3D annotations of the fold's validation volumes (main results)
+#   VARIANT=2d : channel chosen on 2D MIP annotations, threshold from the expected vessel volume fraction
+# Usage: edit IMAGES and OUTPUT_PATH, then  bash run_inference.sh   (or: uv run bash run_inference.sh)
 set -euo pipefail
-
-DATASET_PATH="/path/to/your/dataset"
-OUTPUT_PATH="/path/to/your/output"
-
-# Common inference hyper-parameters (tuned as per the paper)
-COMMON="-batch_size 16 -patch_size 32 -num_worker 8
-        -stride_depth 2 -stride_width 2 -stride_length 2
-        -footprint_radius 1 -area_opening_threshold 8
-        -num_classes 5
-        -dataset_path ${DATASET_PATH}
-        -output_path  ${OUTPUT_PATH}
-        -test True"
-
-# ---------------------------------------------------------------------------
-# 1. Unsupervised  –  WNetMSS3D  (model 2)
-# ---------------------------------------------------------------------------
-echo "=== [1/6] UnSup WNetMSS3D ==="
-uv run python main.py \
-    -model 2 \
-    -model_name "UnSup_WNetMSS3D" \
-    -training_mode "unsupervised" \
-    -hf_model "soumickmj/DILITHIUM_UnSup_WNetMSS3D" \
-    -otsu_thresh_param 0.7 \
-    ${COMMON}
-
-# ---------------------------------------------------------------------------
-# 2. Unsupervised  –  AttWNet3D  (model 3)
-# ---------------------------------------------------------------------------
-echo "=== [2/6] UnSup AttWNet3D ==="
-uv run python main.py \
-    -model 3 \
-    -model_name "UnSup_AttWNet3D" \
-    -training_mode "unsupervised" \
-    -hf_model "soumickmj/DILITHIUM_UnSup_AttWNet3D" \
-    -otsu_thresh_param 0.7 \
-    ${COMMON}
-
-# ---------------------------------------------------------------------------
-# 3. Weakly-supervised  –  WNetMSS3D  –  multi-MIP  (model 2)
-# ---------------------------------------------------------------------------
-echo "=== [3/6] WeaklySup WNetMSS3D mMIP ==="
-uv run python main.py \
-    -model 2 \
-    -model_name "WeaklySup_WNetMSS3D_mMIP" \
-    -training_mode "weakly-supervised" \
-    -with_mip True \
-    -mip_axis "multi" \
-    -hf_model "soumickmj/DILITHIUM_WeaklySup_WNetMSS3D_mMIP" \
-    -otsu_thresh_param 0.3 \
-    ${COMMON}
-
-# ---------------------------------------------------------------------------
-# 4. Weakly-supervised  –  AttWNet3D  –  multi-MIP  (model 3)
-# ---------------------------------------------------------------------------
-echo "=== [4/6] WeaklySup AttWNet3D mMIP ==="
-uv run python main.py \
-    -model 3 \
-    -model_name "WeaklySup_AttWNet3D_mMIP" \
-    -training_mode "weakly-supervised" \
-    -with_mip True \
-    -mip_axis "multi" \
-    -hf_model "soumickmj/DILITHIUM_WeaklySup_AttWNet3D_mMIP" \
-    -otsu_thresh_param 0.3 \
-    ${COMMON}
-
-# ---------------------------------------------------------------------------
-# 5. Weakly-supervised  –  WNetMSS3D  –  single-axis MIP  (model 2)
-# ---------------------------------------------------------------------------
-echo "=== [5/6] WeaklySup WNetMSS3D MIP ==="
-uv run python main.py \
-    -model 2 \
-    -model_name "WeaklySup_WNetMSS3D_MIP" \
-    -training_mode "weakly-supervised" \
-    -with_mip True \
-    -mip_axis "z" \
-    -hf_model "soumickmj/DILITHIUM_WeaklySup_WNetMSS3D_MIP" \
-    -otsu_thresh_param 0.3 \
-    ${COMMON}
-
-# ---------------------------------------------------------------------------
-# 6. Weakly-supervised  –  AttWNet3D  –  single-axis MIP  (model 3)
-# ---------------------------------------------------------------------------
-echo "=== [6/6] WeaklySup AttWNet3D MIP ==="
-uv run python main.py \
-    -model 3 \
-    -model_name "WeaklySup_AttWNet3D_MIP" \
-    -training_mode "weakly-supervised" \
-    -with_mip True \
-    -mip_axis "z" \
-    -hf_model "soumickmj/DILITHIUM_WeaklySup_AttWNet3D_MIP" \
-    -otsu_thresh_param 0.3 \
-    ${COMMON}
-
-echo "=== All inference runs complete. Results saved to: ${OUTPUT_PATH} ==="
+IMAGES="/path/to/volumes/*.nii.gz"
+OUTPUT_PATH="/path/to/output"
+VARIANT=${VARIANT:-3d}
+FOLDS=${FOLDS:-"fold0 fold1 fold2 fold3 fold4"}
+MODELS="DILITHIUM_UnSup_WNetMSS3D DILITHIUM_UnSup_AttWNet3D DILITHIUM_WeaklySup_WNetMSS3D_MIP DILITHIUM_WeaklySup_WNetMSS3D_mMIP DILITHIUM_WeaklySup_AttWNet3D_MIP DILITHIUM_WeaklySup_AttWNet3D_mMIP"
+for m in $MODELS; do
+  for f in $FOLDS; do
+    RULE=$(python -c "from huggingface_hub import hf_hub_download as d; print(d('soumickmj/$m', 'postprocessing.json', subfolder='$f'))")
+    python tools/infer.py --hf soumickmj/$m --subfolder $f --imgs $IMAGES --out $OUTPUT_PATH/$m/$f --rule $RULE --variant $VARIANT
+  done
+done
