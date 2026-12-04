@@ -3,6 +3,10 @@ DILITHIUM: Deep learning with limited supervision for the segmentation of vessel
 
 In this study the Attention WNet proposed in the study ["Upgraded w-net with attention gates and its application in unsupervised 3d liver segmentation"](https://arxiv.org/abs/2011.10654) is adapted for performing 3D patch-based unsupervised vessel segmentation. Additionally, a [UNet MSS](https://link.springer.com/chapter/10.1007/978-3-319-67389-9_32) alternate for the encoder and decoder of the aforementioned WNet is proposed. The MIP-based weak supervision approach is also proposed in this study and the implementation of the proposed methods is presented in this source code.
 
+
+**Trained models:** [Hugging Face collection "DILITHIUM"](https://huggingface.co/collections/soumickmj/dilithium-3d-vessel-segmentation-in-7t-tof-mra-6b12f13ec7734f29334e6c21) (six models, five cross-validation folds each).
+**Code:** this repository. **Data used in the paper:** StudyForrest 7T TOF-MRA with SMILE-UHURA annotations ([Synapse](https://www.synapse.org/uhura)).
+
 ## Setup Instructions
 
 ### Prerequisites
@@ -76,62 +80,84 @@ The results in the paper were produced with this branch. Compared with the first
 - **Evaluation.** `tools/metrics.py` / `tools/evaluate.py`: Dice, AUC, sensitivity, precision, mutual information and recall by vessel diameter.
 - **Model numbers.** `-model 2` = MSS WNet (UNet-MSS encoder and decoder), `-model 3` = Attention WNet.
 
-## Pretrained Models on HuggingFace
+## Pretrained Models on Hugging Face
 
-Each repository holds five models, one per cross-validation fold (`fold0` ... `fold4`; validation volumes in `tools/folds_studyforrest.json`). Every fold folder contains `config.json`, `model.safetensors`, the modelling code and `postprocessing.json` with two binarisation rules:
+All models are in the [DILITHIUM collection](https://huggingface.co/collections/soumickmj/dilithium-3d-vessel-segmentation-in-7t-tof-mra-6b12f13ec7734f29334e6c21). Each repository holds five models, one per cross-validation fold (`fold0` ... `fold4`; validation volumes of each fold in `tools/folds_studyforrest.json`). Every fold folder contains `config.json`, `model.safetensors`, the modelling code and `postprocessing.json` with the binarisation rule of that fold.
 
-- the main rule, chosen on the 3D annotations of the fold's validation volumes (`variant 3d`);
-- `alternative_2d_calibration`: output channel chosen on the axial MIPs of the same annotations, threshold set so that the mask contains the expected vessel volume fraction (`variant 2d`).
+| Model | Encoder / decoder | Training | Repository | `--arch` / `-model` |
+|---|---|---|---|---|
+| MSS WNet Unsup | UNet-MSS | unsupervised (Soft NCut + perceptual reconstruction) | [soumickmj/DILITHIUM_UnSup_WNetMSS3D](https://huggingface.co/soumickmj/DILITHIUM_UnSup_WNetMSS3D) | MSS / 2 |
+| Att. WNet Unsup | Attention U-Net | unsupervised | [soumickmj/DILITHIUM_UnSup_AttWNet3D](https://huggingface.co/soumickmj/DILITHIUM_UnSup_AttWNet3D) | Att / 3 |
+| MSS WNet MIP | UNet-MSS | weakly supervised, axial MIP loss | [soumickmj/DILITHIUM_WeaklySup_WNetMSS3D_MIP](https://huggingface.co/soumickmj/DILITHIUM_WeaklySup_WNetMSS3D_MIP) | MSS / 2 |
+| MSS WNet mMIP | UNet-MSS | weakly supervised, MIP loss on x, y, z | [soumickmj/DILITHIUM_WeaklySup_WNetMSS3D_mMIP](https://huggingface.co/soumickmj/DILITHIUM_WeaklySup_WNetMSS3D_mMIP) | MSS / 2 |
+| Att. WNet MIP | Attention U-Net | weakly supervised, axial MIP loss | [soumickmj/DILITHIUM_WeaklySup_AttWNet3D_MIP](https://huggingface.co/soumickmj/DILITHIUM_WeaklySup_AttWNet3D_MIP) | Att / 3 |
+| Att. WNet mMIP | Attention U-Net | weakly supervised, MIP loss on x, y, z | [soumickmj/DILITHIUM_WeaklySup_AttWNet3D_mMIP](https://huggingface.co/soumickmj/DILITHIUM_WeaklySup_AttWNet3D_mMIP) | Att / 3 |
 
-| Model | Training Mode | HuggingFace Link |
-|---|---|---|
-| WNetMSS3D | Unsupervised | [soumickmj/DILITHIUM_UnSup_WNetMSS3D](https://huggingface.co/soumickmj/DILITHIUM_UnSup_WNetMSS3D) |
-| AttWNet3D | Unsupervised | [soumickmj/DILITHIUM_UnSup_AttWNet3D](https://huggingface.co/soumickmj/DILITHIUM_UnSup_AttWNet3D) |
-| WNetMSS3D | Weakly-supervised (multi-axis MIP) | [soumickmj/DILITHIUM_WeaklySup_WNetMSS3D_mMIP](https://huggingface.co/soumickmj/DILITHIUM_WeaklySup_WNetMSS3D_mMIP) |
-| AttWNet3D | Weakly-supervised (multi-axis MIP) | [soumickmj/DILITHIUM_WeaklySup_AttWNet3D_mMIP](https://huggingface.co/soumickmj/DILITHIUM_WeaklySup_AttWNet3D_mMIP) |
-| WNetMSS3D | Weakly-supervised (MIP, z-axis) | [soumickmj/DILITHIUM_WeaklySup_WNetMSS3D_MIP](https://huggingface.co/soumickmj/DILITHIUM_WeaklySup_WNetMSS3D_MIP) |
-| AttWNet3D | Weakly-supervised (MIP, z-axis) | [soumickmj/DILITHIUM_WeaklySup_AttWNet3D_MIP](https://huggingface.co/soumickmj/DILITHIUM_WeaklySup_AttWNet3D_MIP) |
-
+Loading any of them in Python (replace the repository and the fold):
 ```python
 from transformers import AutoModel
-model = AutoModel.from_pretrained("soumickmj/DILITHIUM_WeaklySup_WNetMSS3D_mMIP", subfolder="fold0", trust_remote_code=True).model
-class_probs, feature_map = model(patches, ops="enc")   # patches: (B, 1, 32, 32, 32), divided by the volume maximum
-```
+from huggingface_hub import hf_hub_download
+import json
 
-## Run Instructions
+repo, fold = "soumickmj/DILITHIUM_WeaklySup_WNetMSS3D_mMIP", "fold0"
+model = AutoModel.from_pretrained(repo, subfolder=fold, trust_remote_code=True).model.eval()
+rule = json.load(open(hf_hub_download(repo, "postprocessing.json", subfolder=fold)))
+# model(x, ops="enc") -> (softmax over K = 5 classes, single-channel map before sigmoid)
+# x: (B, 1, 32, 32, 32) patches of the pre-thresholded volume divided by the volume maximum
+```
+`tools/infer.py` does the whole volume (pre-threshold, normalisation, patching, averaging and binarisation) for you, see below.
+
+## Step-by-step: segmenting your own data with the trained models
+
+1. **Install** the environment (see *Setup Instructions*): `uv sync`, then use `uv run python ...` or activate `.venv`.
+2. **Prepare the data.** One 3D TOF-MRA volume per NIfTI file (`.nii` or `.nii.gz`). The models were trained on 7T TOF-MRA at 0.3 mm isotropic resolution; for other resolutions, consider resampling to about 0.3 mm. No skull stripping or bias correction is needed (the pipeline applies a 3 % histogram pre-threshold and divides by the volume maximum).
+3. **Pick a model and a fold.** The weakly supervised models scored best in the paper (MSS WNet mMIP: median Dice 64.8 on the artefact-free test volumes). Any fold can be used; running all five folds and comparing (or voting) is optional.
+4. **Run inference with the fold's rule:**
+   ```bash
+   uv run python tools/infer.py --hf soumickmj/DILITHIUM_WeaklySup_WNetMSS3D_mMIP --subfolder fold0 \
+       --imgs /data/my_scans/*.nii.gz --out /data/out/mss_mmip_fold0 \
+       --rule "$(uv run python -c "from huggingface_hub import hf_hub_download as d; print(d('soumickmj/DILITHIUM_WeaklySup_WNetMSS3D_mMIP','postprocessing.json',subfolder='fold0'))")" \
+       --variant 3d
+   ```
+   Outputs per scan: `<name>.nii.gz` (binary vessel mask), `<name>_feat.npy` and `<name>_softmax.npy` (soft outputs), `inputs_thr/<name>.npy` (pre-thresholded input). `bash run_inference.sh` runs all six models and five folds.
+5. **Choose the binarisation variant.** `--variant 3d` uses the rule chosen on 3D annotations of the fold's validation volumes (main results of the paper). `--variant 2d` uses the output channel chosen on 2D MIP annotations and sets the threshold so that the mask covers the expected vessel volume (about 1.1 % of the voxels of a StudyForrest volume).
+6. **Recalibrate for a different scanner or protocol (recommended).** The stored rules were chosen on StudyForrest scans. If you have two or three annotated volumes of your own data, run inference on them (step 4, without `--rule`) and choose the rule on them:
+   ```bash
+   uv run python tools/calibrate.py --maps /data/out/calib_maps --labels /data/labels/scanA.nii.gz /data/labels/scanB.nii.gz \
+       --vessel_fraction 0.011 --out my_postprocessing.json
+   ```
+   Then pass `--rule my_postprocessing.json` (and `--variant 3d` or `--variant 2d`) to `tools/infer.py`. With only 2D MIP annotations, use the `mip_only` channel of the output together with a vessel fraction suited to your field of view (`--variant 2d`). Without any annotation, binarisation did not work in the paper.
+7. **Evaluate** against annotations, if available:
+   ```bash
+   uv run python tools/evaluate.py --pred /data/out/mss_mmip_fold0/*.nii.gz --gt /data/labels/*.nii.gz --csv results.csv
+   ```
+   (Dice, AUC, sensitivity, precision, mutual information and recall by vessel diameter.)
+
+## Step-by-step: training the models
+
+1. **Data layout.** `main.py` expects a dataset folder with `train/`, `validate/` (and `test/`) sub-folders of NIfTI volumes; for weak supervision also `train_label/` and `validate_label/` (3D annotations, from which the MIP labels are computed). For the paper's 5-fold cross-validation on SMILE-UHURA:
+   ```bash
+   uv run python tools/make_folds.py --data /path/to/uhuraDS --out /path/to/folds   # fold0 ... fold4 (symbolic links)
+   ```
+   For your own data, create the same layout (one folder per fold, or a single `train/validate` split).
+2. **Train one configuration** (50 epochs, as in the paper):
+   ```bash
+   bash tools/train_cv.sh MSS_mMIP 0 /path/to/folds /path/to/runs     # configs: MSS_Unsup Att_Unsup MSS_MIP MSS_mMIP Att_MIP Att_mMIP
+   ```
+   This calls `main.py` with the paper's settings: batch 15, 32³ patches (8,000 per epoch), learning rate 1e-4, K = 5, per-patch normalisation, mixed precision with a loss-scale floor; unsupervised: Soft NCut 0.1 + reconstruction 1.0; weakly supervised: MIP loss 0.1 + reconstruction 1.0 (NCut 0). The checkpoint with the lowest validation loss is saved as `<out>/<config>/fold<k>/<config>/checkpoint/checkpointbest.pth`; after a time-out, rerunning the same command resumes from `checkpointlast.pth`. One run needs about 8 GB of GPU memory.
+3. **Calibrate and segment** with the trained checkpoint:
+   ```bash
+   uv run python tools/infer.py --ckpt <checkpointbest.pth> --arch MSS --imgs /path/to/folds/fold0/validate/*.nii.gz --out maps_val
+   uv run python tools/calibrate.py --maps maps_val --labels /path/to/folds/fold0/validate_label/* --vessel_fraction 0.011 --out pp.json
+   uv run python tools/infer.py --ckpt <checkpointbest.pth> --arch MSS --imgs /path/to/test/*.nii.gz --out seg --rule pp.json
+   ```
+4. **Fine-tuning** a released model on new data: see the next section (`-hf_model ... -hf_subfolder foldK -train True`, lower learning rate).
 
 ### Generic Hyper-parameters (paper)
 ```code
 -batch_size 15 -patch_size 32 -learning_rate 0.0001 -num_epochs 50 -samples_per_epoch 8000 -stride_depth 16 -stride_width 28 -stride_length 28 -init_threshold 3 -num_classes 5 -radius 4
 ```
 Inference uses a stride of 16 voxels in every direction.
-
-### Inference from Pretrained Weights (HuggingFace)
-
-```bash
-# one model, one fold, with the fold's calibrated rule
-python tools/infer.py --hf soumickmj/DILITHIUM_UnSup_WNetMSS3D --subfolder fold0 \
-    --imgs /path/to/*.nii.gz --out /path/to/output --rule /path/to/fold0/postprocessing.json --variant 3d
-# all six models and five folds:  edit IMAGES / OUTPUT_PATH in run_inference.sh, then
-bash run_inference.sh            # VARIANT=2d bash run_inference.sh for the 2D calibration
-```
-`tools/infer.py` writes the soft outputs (`<name>_feat.npy`, `<name>_softmax.npy`) and, with `--rule`, the binary mask `<name>.nii.gz`. A trained checkpoint can be used instead with `--ckpt <checkpointbest.pth> --arch MSS|Att`.
-
-### Calibrating the binarisation rule for a new model
-
-```bash
-python tools/infer.py --ckpt <checkpointbest.pth> --arch MSS --imgs <validation volumes> --out maps/
-python tools/calibrate.py --maps maps/ --labels <validation annotations> --vessel_fraction 0.011 --out postprocessing.json
-```
-The 96 candidate rules are scored on the annotated validation volumes; the 3D rule maximises the median 3D Dice, the 2D rule takes the channel that maximises the median Dice of the axial MIPs and sets the threshold from `--vessel_fraction` (the paper used the median annotated vessel fraction of each fold's training volumes, 1.04-1.20 %).
-
-### Reproducing the paper's cross-validation
-
-```bash
-python tools/make_folds.py --data /path/to/uhuraDS --out /path/to/folds        # 5 folds of tools/folds_studyforrest.json
-bash tools/train_cv.sh MSS_mMIP 0 /path/to/folds /path/to/runs                 # configs: MSS_Unsup Att_Unsup MSS_MIP MSS_mMIP Att_MIP Att_mMIP
-python tools/evaluate.py --pred seg/*.nii.gz --gt labels/*.nii --csv results.csv
-```
 
 ### Fine-tuning from Pretrained Weights (HuggingFace)
 
