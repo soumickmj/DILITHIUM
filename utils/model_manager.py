@@ -30,7 +30,7 @@ def get_model(model_no, output_ch):  # Send model params from outside
     return model_list.get(model_no, default_model)
 
 
-def load_model_from_hf(repo_id):
+def load_model_from_hf(repo_id, subfolder=""):
     """
     Load a pretrained WNet model from a HuggingFace Hub repository.
     The repository must use the AutoModel/trust_remote_code pattern
@@ -39,5 +39,6 @@ def load_model_from_hf(repo_id):
     with pretrained weights already loaded.
     """
     from transformers import AutoModel
-    hf_model = AutoModel.from_pretrained(repo_id, trust_remote_code=True)
+    # the released repositories hold one model per cross-validation fold in fold0 ... fold4
+    hf_model = AutoModel.from_pretrained(repo_id, subfolder=subfolder, trust_remote_code=True)
     return hf_model.model
