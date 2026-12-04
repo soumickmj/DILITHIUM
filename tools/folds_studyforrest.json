@@ -1,0 +1,35 @@
+{
+  "description": "5-fold cross-validation used in the paper (validation volumes per fold); all 14 volumes are the SMILE-UHURA training+validation volumes; test: sub001, sub002, sub003, sub010",
+  "folds": [
+    [
+      "sub007",
+      "sub018",
+      "sub020"
+    ],
+    [
+      "sub015",
+      "sub009",
+      "sub012"
+    ],
+    [
+      "sub005",
+      "sub011",
+      "sub008"
+    ],
+    [
+      "sub017",
+      "sub004",
+      "sub014"
+    ],
+    [
+      "sub006",
+      "sub019"
+    ]
+  ],
+  "test": [
+    "sub001",
+    "sub002",
+    "sub003",
+    "sub010"
+  ]
+}
