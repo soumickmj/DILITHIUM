@@ -1,5 +1,5 @@
 # DILITHIUM
-DILITHIUM: Deep learning with less-to-no supervision for the segmentation of vessels in high-resolution 7T MRAs using unsupervised and weakly-supervised learning
+DILITHIUM: Deep learning with limited supervision for the segmentation of vessels in high-resolution 7T MRAs using unsupervised and weakly-supervised learning
 
 In this study the Attention WNet proposed in the study ["Upgraded w-net with attention gates and its application in unsupervised 3d liver segmentation"](https://arxiv.org/abs/2011.10654) is adapted for performing 3D patch-based unsupervised vessel segmentation. Additionally, a [UNet MSS](https://link.springer.com/chapter/10.1007/978-3-319-67389-9_32) alternate for the encoder and decoder of the aforementioned WNet is proposed. The MIP-based weak supervision approach is also proposed in this study and the implementation of the proposed methods is presented in this source code.
 
@@ -66,62 +66,72 @@ Dependencies are managed via `pyproject.toml`. Key packages:
  - tensorboard
  - wandb
 
+## What changed for the paper version
+
+The results in the paper were produced with this branch. Compared with the first public release:
+
+- **Training stability.** Anomaly detection (`torch.autograd.set_detect_anomaly`) is off by default (`-detect_anomaly True` to enable); the debug forward hook in `models/unet3d.py` that saved tensors to a hard-coded path and raised on any NaN is removed. Mixed-precision training keeps the loss scale at or above 1, stops if NaN losses exceed 1 % of the training batches, and never overwrites `checkpointlast.pth` with non-finite weights. `-resume True` continues a run from `checkpointlast.pth` (wall-time-limited clusters).
+- **Normalisation.** Training divides each patch by its own maximum (`-vol_norm False`, default). Inference divides every patch by the maximum of the whole pre-thresholded volume (`pipeline.test`, `tools/infer.py`).
+- **Binarisation.** The Otsu-based post-processing is replaced by a calibrated rule: one output channel (`feat` = sigmoid single-channel map, or softmax channel `c0`..`c4`), a polarity and a per-volume quantile, followed by removal of components smaller than 32 voxels and dilation with a radius-1 ball. The rule of each released model is stored in its `postprocessing.json` (`tools/postprocess.py`, `tools/calibrate.py`).
+- **Evaluation.** `tools/metrics.py` / `tools/evaluate.py`: Dice, AUC, sensitivity, precision, mutual information and recall by vessel diameter.
+- **Model numbers.** `-model 2` = MSS WNet (UNet-MSS encoder and decoder), `-model 3` = Attention WNet.
+
 ## Pretrained Models on HuggingFace
 
-The models from this research are publicly available on HuggingFace Hub. You can download the weights and run inference or fine-tune directly using the scripts provided in this repository.
+Each repository holds five models, one per cross-validation fold (`fold0` ... `fold4`; validation volumes in `tools/folds_studyforrest.json`). Every fold folder contains `config.json`, `model.safetensors`, the modelling code and `postprocessing.json` with two binarisation rules:
+
+- the main rule, chosen on the 3D annotations of the fold's validation volumes (`variant 3d`);
+- `alternative_2d_calibration`: output channel chosen on the axial MIPs of the same annotations, threshold set so that the mask contains the expected vessel volume fraction (`variant 2d`).
 
 | Model | Training Mode | HuggingFace Link |
 |---|---|---|
 | WNetMSS3D | Unsupervised | [soumickmj/DILITHIUM_UnSup_WNetMSS3D](https://huggingface.co/soumickmj/DILITHIUM_UnSup_WNetMSS3D) |
 | AttWNet3D | Unsupervised | [soumickmj/DILITHIUM_UnSup_AttWNet3D](https://huggingface.co/soumickmj/DILITHIUM_UnSup_AttWNet3D) |
-| WNetMSS3D | Weakly-supervised (multi-MIP) | [soumickmj/DILITHIUM_WeaklySup_WNetMSS3D_mMIP](https://huggingface.co/soumickmj/DILITHIUM_WeaklySup_WNetMSS3D_mMIP) |
-| AttWNet3D | Weakly-supervised (multi-MIP) | [soumickmj/DILITHIUM_WeaklySup_AttWNet3D_mMIP](https://huggingface.co/soumickmj/DILITHIUM_WeaklySup_AttWNet3D_mMIP) |
+| WNetMSS3D | Weakly-supervised (multi-axis MIP) | [soumickmj/DILITHIUM_WeaklySup_WNetMSS3D_mMIP](https://huggingface.co/soumickmj/DILITHIUM_WeaklySup_WNetMSS3D_mMIP) |
+| AttWNet3D | Weakly-supervised (multi-axis MIP) | [soumickmj/DILITHIUM_WeaklySup_AttWNet3D_mMIP](https://huggingface.co/soumickmj/DILITHIUM_WeaklySup_AttWNet3D_mMIP) |
 | WNetMSS3D | Weakly-supervised (MIP, z-axis) | [soumickmj/DILITHIUM_WeaklySup_WNetMSS3D_MIP](https://huggingface.co/soumickmj/DILITHIUM_WeaklySup_WNetMSS3D_MIP) |
 | AttWNet3D | Weakly-supervised (MIP, z-axis) | [soumickmj/DILITHIUM_WeaklySup_AttWNet3D_MIP](https://huggingface.co/soumickmj/DILITHIUM_WeaklySup_AttWNet3D_MIP) |
 
-Weights are stored as `model.safetensors` and are loaded automatically via the `-hf_model` argument (see below).
+```python
+from transformers import AutoModel
+model = AutoModel.from_pretrained("soumickmj/DILITHIUM_WeaklySup_WNetMSS3D_mMIP", subfolder="fold0", trust_remote_code=True).model
+class_probs, feature_map = model(patches, ops="enc")   # patches: (B, 1, 32, 32, 32), divided by the volume maximum
+```
 
 ## Run Instructions
 
-The implementation covers a wide range of training, testing and inference code. Please follow the instructions below for each specific method and feature.
-
-### Generic Hyper-parameters
-
-The values for each the generic hyper-parameters specified below is curated for the GPU on which the experiments were run.
+### Generic Hyper-parameters (paper)
 ```code
--batch_size 16 -patch_size 32 -learning_rate 0.0001 -num_epochs 50 -stride_depth 16 -stride_width 28 -stride_length 28 -num_worker 8 -init_threshold 3
+-batch_size 15 -patch_size 32 -learning_rate 0.0001 -num_epochs 50 -samples_per_epoch 8000 -stride_depth 16 -stride_width 28 -stride_length 28 -init_threshold 3 -num_classes 5 -radius 4
 ```
-
-*Use stride diemnsions of 2x2x2 for inference
+Inference uses a stride of 16 voxels in every direction.
 
 ### Inference from Pretrained Weights (HuggingFace)
 
-The easiest way to run inference is directly from the HuggingFace Hub pretrained weights using the `-hf_model` argument. No manual checkpoint download is needed — weights are fetched automatically.
+```bash
+# one model, one fold, with the fold's calibrated rule
+python tools/infer.py --hf soumickmj/DILITHIUM_UnSup_WNetMSS3D --subfolder fold0 \
+    --imgs /path/to/*.nii.gz --out /path/to/output --rule /path/to/fold0/postprocessing.json --variant 3d
+# all six models and five folds:  edit IMAGES / OUTPUT_PATH in run_inference.sh, then
+bash run_inference.sh            # VARIANT=2d bash run_inference.sh for the 2D calibration
+```
+`tools/infer.py` writes the soft outputs (`<name>_feat.npy`, `<name>_softmax.npy`) and, with `--rule`, the binary mask `<name>.nii.gz`. A trained checkpoint can be used instead with `--ckpt <checkpointbest.pth> --arch MSS|Att`.
 
-A ready-to-use script is provided at [`run_inference.sh`](run_inference.sh). Edit the `DATASET_PATH` and `OUTPUT_PATH` variables at the top and run:
+### Calibrating the binarisation rule for a new model
 
 ```bash
-# Edit DATASET_PATH and OUTPUT_PATH inside the script first, then:
-bash run_inference.sh
+python tools/infer.py --ckpt <checkpointbest.pth> --arch MSS --imgs <validation volumes> --out maps/
+python tools/calibrate.py --maps maps/ --labels <validation annotations> --vessel_fraction 0.011 --out postprocessing.json
 ```
+The 96 candidate rules are scored on the annotated validation volumes; the 3D rule maximises the median 3D Dice, the 2D rule takes the channel that maximises the median Dice of the axial MIPs and sets the threshold from `--vessel_fraction` (the paper used the median annotated vessel fraction of each fold's training volumes, 1.04-1.20 %).
 
-The script runs all 6 pretrained models in sequence. To run a single model manually, e.g. the unsupervised AttWNet3D model:
+### Reproducing the paper's cross-validation
 
 ```bash
-uv run python main.py \
-    -model 3 \
-    -model_name "UnSup_AttWNet3D" \
-    -training_mode "unsupervised" \
-    -hf_model "soumickmj/DILITHIUM_UnSup_AttWNet3D" \
-    -dataset_path <path_to_dataset> \
-    -output_path <path_to_output> \
-    -test True \
-    -batch_size 16 -patch_size 32 -num_classes 5 -num_worker 8 \
-    -stride_depth 2 -stride_width 2 -stride_length 2 \
-    -otsu_thresh_param 0.7 -area_opening_threshold 8 -footprint_radius 1
+python tools/make_folds.py --data /path/to/uhuraDS --out /path/to/folds        # 5 folds of tools/folds_studyforrest.json
+bash tools/train_cv.sh MSS_mMIP 0 /path/to/folds /path/to/runs                 # configs: MSS_Unsup Att_Unsup MSS_MIP MSS_mMIP Att_MIP Att_mMIP
+python tools/evaluate.py --pred seg/*.nii.gz --gt labels/*.nii --csv results.csv
 ```
-
-Use `-otsu_thresh_param 0.7` for unsupervised models and `-otsu_thresh_param 0.3` for weakly-supervised models.
 
 ### Fine-tuning from Pretrained Weights (HuggingFace)
 
@@ -170,7 +180,7 @@ After fine-tuning, the best checkpoint is saved under `<output_path>/<model_name
 python main.py -model 2 -model_name <name_of_the_current_run> -dataset_path <path_to_dataset_folder> -output_path <path_to_output_folder> -training_mode "unsupervised" -train True -s_ncut_loss_coeff 0.1 -reconstr_loss_coeff 1.0 -radius 4 -num_classes 5 ...<generic_hyper_parameters>
 ```
 
-Select relevant model by selecting -model as 1 (for UNet), 2 (for Attention UNet) or 3 (for UNet MSS) for the encoder and decoder of WNet.
+Select the model with -model 1 (UNet), 2 (UNet MSS) or 3 (Attention UNet) for the encoder and decoder of the WNet.
 Dataset folder can be organized as illustrated below:<br/>
 If cross validation is to be performed, please create the dataset folder consisting of
 train and train_label folders along with test and test_label folders
@@ -201,26 +211,11 @@ python main.py -model 2 -model_name <name_of_the_current_run> -dataset_path <pat
 
 Select the MIP axis by selecting -mip_axis as "x" (for x-axis), "y" (for y-axis), "z" (for z-axis) or "multi" (for multi-axial MIP loss).
 
-### Generate inference on 3D nifti volume
-The inference can be drawn on a specific 3D volume or a set of 3D volumes in a directory.<br/>
-The following inference hyper-parameters are tuned for the experiments:
+### Generate inference on 3D nifti volume (main.py)
+`main.py -test True` (folder) and `-predict True` (single volume) use the same inference as `tools/infer.py` (pre-threshold, volume normalisation, averaged patches) and save the soft outputs; add `-postprocessing_json <postprocessing.json> -postprocessing_variant 3d|2d` to also write the binary mask.
 ```code
--stride_depth 2 -stride_width 2 -stride_length 2 -otsu_thresh_param 0.1 -area_opening_threshold 32 -footprint_radius 1 
+python main.py -model 2 -pre_train True -load_path <path_to_checkpoint.pth> -dataset_path <folder_with_test/> -output_path <out> -test True -stride_depth 16 -stride_width 16 -stride_length 16 -postprocessing_json <postprocessing.json>
 ```
-Set -otsu_thresh_param as 0.3 (for Weakly-supervised Att. MIP and mMIP methods) or 0.7 (otherwise). Set -area_opening_threshold as 8. 
-*These params can be further tuned.
-
-For a single 3D volume:
-```code
-python main.py -model 2 -pre_train True -load_path <path_to_checkpoint.pth> -checkpoint_filename <if_other_than_'checkpointbest.pth'> -dataset_path <path_to_folder_containing_nii> -output_path <path_to_output_folder> -predictor_path <path_to_nii.gz> -predict True ...<inference_hyper_parameters>
-```
-Select -model depending on the pre-trained model.
-
-For a set of 3D volumes:
-```code
-python main.py -model 2 -pre_train True -load_path <path_to_checkpoint.pth> -checkpoint_filename <if_other_than_'checkpointbest.pth'> -dataset_path <path_to_folder_containing_nii> -output_path <path_to_output_folder> -test True ...<inference_hyper_parameters>
-```
-*The inference is a time-consuming process as it involves overlapping patches of size 32x32x32 over the entire 3D volume of size 480x640x164.
 
 ### Creating Vessel Diameter Mask
 The implementation includes a novel evaluation method where the quality of the segmented vasculature of different size can be compared between the predicted segmentation and the ground truth.
@@ -290,7 +285,13 @@ The wandb config properties can be found at https://wandb.ai/authorize after cre
 | -sigmaX | weight for spation correlation in soft_ncut_loss calculation | 4 |
 | -sigmaI | weight for pixel intensity correlation in soft_ncut_loss calculation | 10 |
 | -init_threshold | Initial histogram threshold (in %) | 3 |
-| -otsu_thresh_param | parameter for otsu thresholding. Use 0.1 for unsupervised and 0.5 for weakly-supervised. | 0.1 |
+| -otsu_thresh_param | not used any more (Otsu post-processing replaced by calibrated binarisation, see above) | 0.1 |
+| -vol_norm | training normalisation: False = per-patch maximum (paper), True = volume maximum | False |
+| -resume | resume training from checkpointlast.pth | False |
+| -detect_anomaly | enable torch.autograd anomaly detection (debugging) | False |
+| -hf_subfolder | fold of a released HuggingFace model (fold0 ... fold4) | fold0 |
+| -postprocessing_json | binarisation rule for -test / -predict | (none) |
+| -postprocessing_variant | 3d (rule from 3D annotations) or 2d (MIP channel + vessel-volume prior) | 3d |
 | -area_opening_threshold | parameter for morphological area-opening. Use 32 for unsupervised and 8 for weakly-supervised. | 32 |
 | -footprint_radius | radius of structural footprint for morphological dilation | 1 |
 | -fold_index | Fold Index for loading the model trained with cross validation | "" |
